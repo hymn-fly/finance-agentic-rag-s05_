@@ -49,6 +49,16 @@ class AgentState(TypedDict, total=False):
     notices: list[str]
     trace: list[str]
     latency_ms: float
+    # 구간별 지연(ms). 재검색으로 retrieve 가 여러 번 돌면 더한다 → 사용자가 실제로 기다린 시간.
+    # {"search_ms", "rerank_ms", "rerank_candidates", "answer_ms", "retrieve_calls"}
+    timings: dict
+
+
+def _add_ms(state: AgentState, **ms: float) -> dict:
+    t = dict(state.get("timings") or {})
+    for k, v in ms.items():
+        t[k] = round(t.get(k, 0.0) + v, 1)
+    return t
 
 
 # ── PII 마스킹 ────────────────────────────────────────────────────────
@@ -129,6 +139,7 @@ def retrieve(state: AgentState) -> AgentState:
 
     hits: list[dict] = []
     current = f
+    t_search = time.perf_counter()
     while True:
         hits = _search_both(state["query"], state.get("masked_question", ""), p, to_qdrant(current))
         if hits or current is None:
@@ -138,12 +149,18 @@ def retrieve(state: AgentState) -> AgentState:
             break
         notices.append("필터로 0건이 나와 조건을 완화했습니다.")
         current = nxt
+    search_ms = (time.perf_counter() - t_search) * 1000   # Dense+BM25+RRF, 필터 완화 재시도 포함
 
     if f.effective_on == "latest":
         hits = pick_latest(hits)
 
     # 순서는 사용자 질문 기준으로 매긴다. 재작성이 뜻을 비틀었어도 리랭커는 원 질문을 본다.
+    n_candidates = len(hits)
+    t_rerank = time.perf_counter()
     hits, _ = rerank.rerank(state.get("masked_question") or state["query"], hits, top_k=p["top_k"])
+    rerank_ms = (time.perf_counter() - t_rerank) * 1000
+    timings = _add_ms(state, search_ms=search_ms, rerank_ms=rerank_ms, retrieve_calls=1)
+    timings["rerank_candidates"] = n_candidates
     for h in hits:
         if h.get("expired"):
             msg = policy()["notices"]["expired_document"].format(review_expiry=h.get("review_expiry", ""))
@@ -153,7 +170,7 @@ def retrieve(state: AgentState) -> AgentState:
             notices.append(policy()["notices"]["synthetic"])
 
     return {"hits": hits, "chunk_ids": [h["chunk_id"] for h in hits],
-            "notices": notices, "trace": trace}
+            "notices": notices, "trace": trace, "timings": timings}
 
 
 # ── grade ────────────────────────────────────────────────────────────
@@ -188,13 +205,36 @@ def grade(state: AgentState) -> AgentState:
       none         근거가 질문과 무관하거나 아예 없다   → 거절
     판정은 LLM 이 하되(GRADE 프롬프트 + Grade 스키마), 근거 밖 지식과 근거 안의 지시문은 쓰지 않는다.
     """
+    hits = state.get("hits", [])
+    trace = state.get("trace", []) + ["grade"]
+    if not hits:
+        return {"grade": "none", "trace": trace}
+
+    total = sum(len(h["text"]) for h in hits)
+    llm = get_llm("grade", size="small")
+    if is_fake(llm):
+        minimum = policy()["retrieval"]["min_context_chars"]
+        v = "sufficient" if total >= minimum else "insufficient"
+        return {"grade": v, "trace": trace}
+
+    try:
+        judge = GRADE | llm.with_structured_output(Grade, method="json_schema")
+        out = judge.invoke({"question": state["masked_question"],
+                            "context": _context(hits)})
+        if isinstance(out, Grade):
+            v = out.verdict
+        else:
+            v = str(out.get("verdict", "insufficient"))
+    except Exception:
+        v = "insufficient" if total else "none"
+    return {"grade": v, "trace": trace}
+    
     # ── TODO: 여기를 채우세요 ──────────────────────────────
     # 요구사항은 tests/test_agent.py 의 grade 테스트 4개가 정한다. 재료는 이 파일 위에 다 있다.
     #   GRADE(프롬프트) · Grade(스키마) · _context(hits) · get_llm("grade", size="small") · is_fake · policy()["retrieval"]["min_context_chars"]
     # 돌려줄 것: {"grade": "sufficient" | "insufficient" | "none", "trace": state.get("trace", []) + ["grade"]}
     # 생각할 것 셋. 근거가 하나도 없을 때 LLM 을 부를 이유가 있는가. 키가 없을 때(is_fake) 무엇으로 판정할 것인가.
     # LLM 호출이 실패하면 어느 쪽으로 기울 것인가 — 근거가 있는데 "none" 으로 보내면 거절이고, 그것이 오거절이다.
-    raise NotImplementedError("TODO: grade 를 구현하세요")
 
 
 def route_after_grade(state: AgentState) -> Literal["answer", "retry", "abstain"]:
@@ -203,12 +243,21 @@ def route_after_grade(state: AgentState) -> Literal["answer", "retry", "abstain"
     재검색 상한(settings.max_retries)을 여기서 지킨다. 상한이 없으면 근거가 없는 질문에서
     루프가 끝나지 않는다. 3회차 노트북의 route_after_grade 와 같은 자리이고, 분기가 둘에서 셋이 됐다.
     """
+    grade = state.get("grade", "none")
+    if grade == "sufficient":
+        return "answer"
+    if grade == "insufficient":
+        if state.get("retry_count", 0) < get_settings().max_retries:
+            return "retry"
+        return "answer"  # 상한에 닿으면 한계를 밝힌 답변
+    if grade == "none":
+        return "abstain"
+    
     # ── TODO: 여기를 채우세요 ──────────────────────────────
     # 요구사항은 tests/test_agent.py 의 route 테스트 5개가 정한다. "answer" | "retry" | "abstain" 중 하나를 돌려준다.
     # 상한은 get_settings().max_retries, 지금까지 횟수는 state.get("retry_count", 0).
     # 생각할 것 둘. none 을 재검색하면 어떤 질문에서 무슨 일이 생기는가.
     # insufficient 가 상한에 닿으면 거절인가, 한계를 밝힌 답변인가 — docs/adr/ADR-004-agent-policy.md 가 정했다.
-    raise NotImplementedError("TODO: route_after_grade 를 구현하세요")
 
 
 def bump_retry(state: AgentState) -> AgentState:
@@ -255,10 +304,12 @@ def answer(state: AgentState) -> AgentState:
                     f"계산 과정:\n{steps}\n근거 조항: {c.get('basis_article','')}")
 
     llm = get_llm("answer", size="main")
+    t0 = time.perf_counter()
     text = (ANSWER | llm).invoke({"question": state["masked_question"],
                                   "context": context}).content
+    timings = _add_ms(state, answer_ms=(time.perf_counter() - t0) * 1000)
     esc = _escalation(state["question"])
-    return {"answer": text, "abstained": False, "notices": notices,
+    return {"answer": text, "abstained": False, "notices": notices, "timings": timings,
             "escalation_reason": policy()["escalation"]["message"] if esc else "",
             "trace": state.get("trace", []) + ["answer"]}
 
